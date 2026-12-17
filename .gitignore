@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Regenerable data (run `python -m bacpred.cli collect` / `download`)
+data/raw/
+data/database/
+data/logs/
+*.db
+*.db-wal
+*.db-shm
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
