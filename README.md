@@ -17,6 +17,10 @@ most likely on الإنية والغيرية (27%) or الدولة (25%); الن
 
 ![Which chapter gets the text](reports/figures/text_chapter.png)
 
+**ML lesson:** [reports/philo_2027_parts.md](reports/philo_2027_parts.md) predicts which chapter goes in which part
+(exercises / text / essay) and walks through baselines, back-testing, a puzzle constraint, overfitting,
+a luck check and reading the model. Result: no method beats pure guessing overall.
+
 ## Pipeline
 
 | Step | Command | Output |
@@ -26,6 +30,7 @@ most likely on الإنية والغيرية (27%) or الدولة (25%); الن
 | 3. Download selected papers (SHA-256, OCR need detected) | `python -m bacpred.cli download --section informatique,math --subject philo --kind statement` | `data/raw/documents/` |
 | 4. Tag items (manual, from the scanned papers) | edit `data/processed/philo_items.csv` | 95 items, each tagged with one of the 5 chapters |
 | 5. Evaluate models, write the report and charts | `python -m bacpred.models.philo` | `reports/philo_2027.md`, `reports/figures/`, CSV/JSON |
+| 6. ML lesson: chapter × part model | `python -m bacpred.models.philo_parts` | `reports/philo_2027_parts.md`, CSV |
 
 Setup: Python ≥ 3.12, `pip install -e . scikit-learn lightgbm pandas matplotlib` (on Windows, keep the venv at a short path such as `C:\venvs\bac`). After an editable install the commands work from any folder.
 
