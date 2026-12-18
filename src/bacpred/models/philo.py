@@ -1,20 +1,21 @@
-"""Philosophy (scientific sections) — chapter and idea probability models (BacScope v0.2).
+"""Philosophy, BAC Informatique — chapter probability models (BacScope v0.3).
+
+Predictions are made ONLY for the 5 official programme chapters:
+    الإنية والغيرية · الخصوصية والكونية · النمذجة · الدولة · الخير والسعادة
 
 Data (data/processed/):
-  philo_items.csv     5 items per paper (ex1, ex2, text, essay1, essay2), 2008 (new regime) - 2026
-  philo_chapters.csv  the 5 official programme chapters
-  philo_taxonomy.csv  15 provisional ideas ("concepts") inside those chapters
+  philo_papers.csv    which paper the Informatique section sat each year, with the evidence
+  philo_items.csv     5 items per paper (ex1, ex2, text, essay1, essay2), tagged with a chapter
+  philo_chapters.csv  the 5 official chapters
 
 Questions answered for the next exam:
-  1. P(chapter appears anywhere)            - near-certain for every chapter, shown for completeness
-  2. P(chapter is the 6-point text)         - which chapter gets the text analysis
-  3. P(chapter is one of the 2 essay subjects)
-  4. P(idea appears anywhere)               - the most informative level
+  1. P(chapter appears anywhere in the paper)
+  2. P(chapter is the 6-point text analysis)
 
-Every probability is back-tested rolling-origin: to score year t, only years < t are used.
+Every method is back-tested rolling-origin: to score year t, only years < t are used.
 No exam ever predicts itself.
 
-    python -m bacpred.models.philo        # evaluation + forecasts + reports/philo_2027.md + figures
+    python -m bacpred.models.philo        # evaluation + forecast + reports/philo_<year>.md + figure
 """
 
 from __future__ import annotations
@@ -32,174 +33,111 @@ from bacpred.config import PROJECT_ROOT
 DATA = PROJECT_ROOT / "data" / "processed"
 OUT = PROJECT_ROOT / "reports"
 FIG = OUT / "figures"
-FIRST_YEAR = 2008
-MIN_HISTORY = 3            # a training row needs >= 3 earlier years
-TEST_YEARS = list(range(2016, 2027))
-THEMES = ["SO", "ID", "SC", "ET", "PO"]
-K = 5                      # 5 slots per paper
-HALF_LIFE = 4.0            # years, for recency weighting
-VERSION = "v0.2"
 
-FEATURES = ["rate_all", "rate_3", "rate_5", "last_year", "years_since", "streak",
-            "theme_share", "text_rate", "ew_rate"]
+SECTION = "informatique"
+# False: use every paper the Informatique section sat, including the 3 years where the
+#        site's Informatique link is broken (2016, 2024: 404; 2021: serves the 2020 paper)
+#        and the paper header proves the section took it.
+# True:  use only years with a working Informatique file on bacweb.tn.
+STRICT_INFO_LINKS = False
+
+THEMES = ["SO", "ID", "SC", "ET", "PO"]
+TEST_YEARS = list(range(2016, 2027))
+MIN_HISTORY = 3            # a training row needs >= 3 earlier papers
+HALF_LIFE = 4.0            # years, for recency weighting
+VERSION = "v0.3"
 
 
 # --------------------------------------------------------------------------- data
 def load() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     items = pd.read_csv(DATA / "philo_items.csv")
-    tax = pd.read_csv(DATA / "philo_taxonomy.csv")
     chapters = pd.read_csv(DATA / "philo_chapters.csv")
-    if set(tax.theme) - set(chapters.theme):
-        raise ValueError("taxonomy has themes that are not official chapters")
-    unknown = set(items.concept) - set(tax.concept)
-    if unknown:
-        raise ValueError(f"concepts missing from taxonomy: {unknown}")
+    papers = pd.read_csv(DATA / "philo_papers.csv")
+    papers = papers[papers.section == SECTION]
+    if STRICT_INFO_LINKS:
+        papers = papers[papers.evidence == "info_link"]
+    if set(items.theme) - set(chapters.theme):
+        raise ValueError("items tagged with a chapter that is not in philo_chapters.csv")
+    items = items[items.year.isin(papers.year)].copy()
+    missing = set(papers.year) - set(items.year)
+    if missing:
+        raise ValueError(f"papers listed but not tagged: {sorted(missing)}")
     n = items.groupby("year").slot.count()
     if (n != 5).any():
         raise ValueError(f"years without exactly 5 items: {n[n != 5].to_dict()}")
-    return items, tax, chapters
-
-
-def presence_matrix(items: pd.DataFrame, labels: list[str], col: str) -> pd.DataFrame:
-    years = sorted(items.year.unique())
-    m = pd.DataFrame(0, index=years, columns=labels)
-    for y, c in items[["year", col]].itertuples(index=False):
-        m.loc[y, c] = 1
-    return m
+    return items, chapters, papers
 
 
 def recency_weights(t: int, years) -> np.ndarray:
     return 0.5 ** ((t - 1 - np.asarray(years)) / HALF_LIFE)
 
 
-# --------------------------------------------------------------------------- ideas (concepts)
-def features_for_year(t: int, pres: pd.DataFrame, items: pd.DataFrame, tax: pd.DataFrame) -> pd.DataFrame:
-    """Features for predicting year t, using only years < t."""
-    hist = pres.loc[pres.index < t]
-    hi = items[items.year < t]
-    n = len(hist)
-    theme_of = dict(zip(tax.concept, tax.theme))
-    theme_counts = hi.theme.value_counts()
-    concept_counts = hi.concept.value_counts()
-    text_counts = hi[hi.slot == "text"].concept.value_counts()
-    w = recency_weights(t, hist.index.values)
-    rows = []
-    for c in pres.columns:
-        col = hist[c].values
-        seen = np.flatnonzero(col)
-        streak = 0
-        for v in col[::-1]:
-            if not v:
-                break
-            streak += 1
-        rows.append({
-            "year": t, "concept": c, "theme": theme_of[c], "n_hist": n,
-            "rate_all": (col.sum() + 1) / (n + 2),
-            "rate_3": col[-3:].mean() if n else 0.0,
-            "rate_5": col[-5:].mean() if n else 0.0,
-            "last_year": int(col[-1]) if n else 0,
-            "years_since": (n - seen[-1]) if len(seen) else n + 1,
-            "streak": streak,
-            "theme_share": (concept_counts.get(c, 0) + 0.5) / (theme_counts.get(theme_of[c], 0) + 1.0),
-            "text_rate": text_counts.get(c, 0) / max(n, 1),
-            "ew_rate": float((w * col).sum() / w.sum()) if n else 0.0,
-        })
-    out = pd.DataFrame(rows)
-    out["y"] = pres.loc[t].values if t in pres.index else np.nan
-    return out
-
-
-def build_panel(pres, items, tax) -> pd.DataFrame:
-    years = [y for y in pres.index if y - FIRST_YEAR >= MIN_HISTORY]
-    return pd.concat([features_for_year(y, pres, items, tax) for y in years], ignore_index=True)
-
-
-MODELS = ["frequency", "recency_weighted", "logistic", "lightgbm"]
-MODEL_LABELS = {"frequency": "Frequency (how often it came up)",
-                "recency_weighted": "Recency-weighted frequency (recent years count more)",
-                "logistic": "Logistic regression", "lightgbm": "LightGBM (gradient-boosted trees)",
-                "base_rate": "No information (same % for every idea)"}
-
-
-def fit_predict(name: str, train: pd.DataFrame, test: pd.DataFrame) -> np.ndarray:
-    if name == "frequency":
-        return test.rate_all.values
-    if name == "recency_weighted":
-        return test.ew_rate.values * 0.9 + 0.05
-    if name == "logistic":
-        from sklearn.linear_model import LogisticRegression
-        from sklearn.pipeline import make_pipeline
-        from sklearn.preprocessing import StandardScaler
-        m = make_pipeline(StandardScaler(), LogisticRegression(alpha=1 / 0.3, max_iter=2000))
-        m.fit(train[FEATURES], train.y.astype(int))
-        return m.predict_proba(test[FEATURES])[:, 1]
-    if name == "lightgbm":
-        import lightgbm as lgb
-        m = lgb.LGBMClassifier(n_estimators=80, learning_rate=0.05, num_leaves=4, max_depth=2,
-                               min_child_samples=8, reg_lambda=2.0, subsample=0.8, subsample_freq=1,
-                               colsample_bytree=0.8, random_state=0, verbose=-1)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            m.fit(train[FEATURES], train.y.astype(int))
-            return m.predict_proba(test[FEATURES])[:, 1]
-    raise ValueError(name)
-
-
-def ranking_metrics(y: np.ndarray, p: np.ndarray, k: int = K) -> dict:
-    order = np.argsort(-p, kind="stable")
-    top = y[order[:k]]
-    rel = y.sum()
-    hits, ap = 0, 0.0
-    for i, v in enumerate(y[order], 1):
-        if v:
-            hits += 1
-            ap += hits / i
-    return {"precision@5": top.sum() / k, "recall@5": top.sum() / rel if rel else np.nan,
-            "avg_precision": ap / rel if rel else np.nan, "brier": float(np.mean((p - y) ** 2))}
-
-
-def evaluate_concepts(panel: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    rows, preds = [], []
-    for t in TEST_YEARS:
-        train, test = panel[panel.year < t], panel[panel.year == t]
-        y = test.y.values.astype(int)
-        base = np.full(len(y), train.y.mean())
-        rows.append({"year": t, "model": "base_rate", **ranking_metrics(y, base + 1e-9 * np.arange(len(y)))})
-        for name in MODELS:
-            p = fit_predict(name, train, test)
-            rows.append({"year": t, "model": name, **ranking_metrics(y, p)})
-            preds.append(pd.DataFrame({"year": t, "model": name, "concept": test.concept.values, "p": p, "y": y}))
-    per_year = pd.DataFrame(rows)
-    summary = per_year.groupby("model")[["precision@5", "recall@5", "avg_precision", "brier"]].mean()
-    summary["ap_std"] = per_year.groupby("model").avg_precision.std()
-    return per_year, summary.sort_values("avg_precision", ascending=False), pd.concat(preds, ignore_index=True)
-
-
-def calibration(preds: pd.DataFrame, model: str) -> pd.DataFrame:
-    """Reliability table: when the model said ~X%, how often did the idea actually appear?"""
-    p = preds[preds.model == model]
-    bins = [0, 0.2, 0.4, 0.6, 0.8, 1.0001]
-    labels = ["0-20%", "20-40%", "40-60%", "60-80%", "80-100%"]
-    g = p.assign(bin=pd.cut(p.p, bins, labels=labels, right=False)).groupby("bin", observed=False)
-    return pd.DataFrame({"predictions": g.size(), "avg_predicted": g.p.mean(), "actually_appeared": g.y.mean()})
-
-
-# --------------------------------------------------------------------------- chapters
-def chapter_appear_prob(items: pd.DataFrame, t: int, slots: list[str] | None, prior: float) -> dict[str, float]:
-    """Recency-weighted rate of a chapter appearing (in any slot, or in the given slots),
-    shrunk toward `prior` with one pseudo-year."""
+# --------------------------------------------------------------------------- 1. chapter appears
+def appear_probs(items: pd.DataFrame, t: int) -> dict[str, float]:
+    """Recency-weighted share of past papers containing the chapter, shrunk toward 50%
+    with one pseudo-paper so a short history never gives exactly 0% or 100%."""
     hist = items[items.year < t]
     years = sorted(hist.year.unique())
     w = recency_weights(t, years)
-    sel = hist if slots is None else hist[hist.slot.isin(slots)]
     out = {}
     for th in THEMES:
-        x = np.array([int(((sel.year == y) & (sel.theme == th)).any()) for y in years])
-        out[th] = float((w * x).sum() + prior) / (w.sum() + 1.0)
+        x = np.array([int(((hist.year == y) & (hist.theme == th)).any()) for y in years])
+        out[th] = float((w * x).sum() + 0.5) / (w.sum() + 1.0)
     return out
 
 
-def text_theme_probs(items: pd.DataFrame, t: int, method: str) -> dict[str, float]:
+def flat_appear_rate(items: pd.DataFrame, t: int) -> float:
+    """Share of all (past paper, chapter) pairs where the chapter appeared — one % for every chapter."""
+    hist = items[items.year < t]
+    return float(np.mean([((hist.year == y) & (hist.theme == th)).any()
+                          for y in hist.year.unique() for th in THEMES]))
+
+
+def evaluate_appear(items: pd.DataFrame) -> pd.DataFrame:
+    """Brier score (lower = better) of the recency method vs. one flat % for every chapter."""
+    rows = []
+    years = sorted(items.year.unique())
+    for t in [y for y in TEST_YEARS if y in years]:
+        base = flat_appear_rate(items, t)
+        p = appear_probs(items, t)
+        for th in THEMES:
+            yv = int(((items.year == t) & (items.theme == th)).any())
+            rows.append({"recency_weighted": (p[th] - yv) ** 2, "flat_rate": (base - yv) ** 2})
+    return pd.DataFrame(rows).mean().to_frame("brier")
+
+
+# --------------------------------------------------------------------------- 2. text chapter
+def text_features(items: pd.DataFrame, t: int) -> pd.DataFrame:
+    """One row per chapter for predicting the text chapter of year t (years < t only)."""
+    hist = items[items.year < t]
+    years = sorted(hist.year.unique())
+    seq = hist[hist.slot == "text"].set_index("year").theme
+    n = len(years)
+    rows = []
+    for th in THEMES:
+        txt_years = [y for y in years if seq.get(y) == th]
+        rows.append({
+            "year": t, "theme": th,
+            "text_rate": (len(txt_years) + 1) / (n + 5),                       # Laplace over 5 chapters
+            "text_last_year": int(bool(years) and seq.get(years[-1]) == th),
+            "years_since_text": min((t - max(txt_years)) if txt_years else 10, 10),
+            "appear_rate": hist[hist.theme == th].year.nunique() / max(n, 1),
+            "y": int(items[(items.year == t) & (items.slot == "text")].theme.eq(th).any())
+            if t in set(items.year) else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
+TEXT_FEATURES = ["text_rate", "text_last_year", "years_since_text", "appear_rate"]
+TEXT_METHODS = {
+    "uniform": "Pure guess (20% each)",
+    "frequency": "Frequency (how often each chapter was the text)",
+    "no_repeat": "Frequency + last year's text chapter rarely returns",
+    "logistic": "Logistic regression (machine learning)",
+}
+
+
+def text_probs(items: pd.DataFrame, t: int, method: str) -> dict[str, float]:
     hist = items[(items.year < t) & (items.slot == "text")].sort_values("year")
     counts = hist.theme.value_counts().reindex(THEMES, fill_value=0)
     if method == "uniform":
@@ -210,16 +148,29 @@ def text_theme_probs(items: pd.DataFrame, t: int, method: str) -> dict[str, floa
         # Frequency, but last year's text chapter gets the smoothed empirical repeat rate.
         p = counts.values + 1.0
         seq = hist.theme.tolist()
-        if seq:
+        if len(seq) > 1:
             repeats = sum(a == b for a, b in zip(seq, seq[1:]))
-            rep_rate = (repeats + 0.5) / (len(seq) - 1 + 1.0) if len(seq) > 1 else 0.2
+            rep_rate = (repeats + 0.5) / (len(seq) - 1 + 1.0)
             last = THEMES.index(seq[-1])
             p = p / p.sum()
             others = np.delete(np.arange(5), last)
             p[others] = p[others] / p[others].sum() * (1 - rep_rate)
             p[last] = rep_rate
+    elif method == "logistic":
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+        years = sorted(items.year.unique())
+        train_years = [y for y in years if y < t and sum(1 for z in years if z < y) >= MIN_HISTORY]
+        train = pd.concat([text_features(items, y) for y in train_years], ignore_index=True)
+        m = make_pipeline(StandardScaler(), LogisticRegression(alpha=1 / 0.3, max_iter=2000))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            m.fit(train[TEXT_FEATURES], train.y.astype(int))
+        p = m.predict_proba(text_features(items, t)[TEXT_FEATURES])[:, 1]
     else:
         raise ValueError(method)
+    p = np.asarray(p, dtype=float)
     p = p / p.sum()
     return {k: float(v) for k, v in zip(THEMES, p)}
 
@@ -227,41 +178,46 @@ def text_theme_probs(items: pd.DataFrame, t: int, method: str) -> dict[str, floa
 def evaluate_text(items: pd.DataFrame) -> pd.DataFrame:
     truth = items[items.slot == "text"].set_index("year").theme
     rows = []
-    for m in ["uniform", "frequency", "no_repeat"]:
-        for t in TEST_YEARS:
-            p = text_theme_probs(items, t, m)
+    for m in TEXT_METHODS:
+        for t in [y for y in TEST_YEARS if y in truth.index]:
+            p = text_probs(items, t, m)
             ranked = sorted(p, key=p.get, reverse=True)
-            rows.append({"model": m, "year": t, "log_loss": -np.log(p[truth[t]]),
-                         "top1": ranked[0] == truth[t], "top2": truth[t] in ranked[:2]})
-    return pd.DataFrame(rows).groupby("model")[["log_loss", "top1", "top2"]].mean().sort_values("log_loss")
+            rows.append({"method": m, "year": t, "log_loss": -np.log(p[truth[t]]),
+                         "top1": ranked[0] == truth[t], "top2": truth[t] in ranked[:2],
+                         "brier": sum((p[th] - (th == truth[t])) ** 2 for th in THEMES)})
+    return pd.DataFrame(rows).groupby("method")[["log_loss", "top1", "top2", "brier"]].mean().sort_values("log_loss")
 
 
 def evaluate_essay(items: pd.DataFrame) -> pd.DataFrame:
-    """Brier score of P(chapter is an essay subject) vs. the flat 2-in-5 guess."""
+    """Kept as a check: does history predict the 2 essay chapters better than a flat 40%?"""
     rows = []
-    for t in TEST_YEARS:
+    years = sorted(items.year.unique())
+    for t in [y for y in TEST_YEARS if y in years]:
+        hist = items[items.year < t]
+        hy = sorted(hist.year.unique())
+        w = recency_weights(t, hy)
         truth = set(items[(items.year == t) & items.slot.str.startswith("essay")].theme)
-        p = chapter_appear_prob(items, t, ["essay1", "essay2"], prior=0.4)
         for th in THEMES:
-            y = int(th in truth)
-            rows.append({"year": t, "recency_weighted": (p[th] - y) ** 2, "flat_40pct": (0.4 - y) ** 2})
-    return pd.DataFrame(rows)[["recency_weighted", "flat_40pct"]].mean().to_frame("brier")
+            x = np.array([int(((hist.year == y) & (hist.theme == th) & hist.slot.str.startswith("essay")).any())
+                          for y in hy])
+            p = float((w * x).sum() + 0.4) / (w.sum() + 1.0)
+            yv = int(th in truth)
+            rows.append({"recency_weighted": (p - yv) ** 2, "flat_40pct": (0.4 - yv) ** 2})
+    return pd.DataFrame(rows).mean().to_frame("brier")
 
 
 # --------------------------------------------------------------------------- facts
 def chapter_facts(items: pd.DataFrame) -> pd.DataFrame:
     rows = []
     n_years = items.year.nunique()
-    recent = items[items.year >= 2014]
     for th in THEMES:
         s = items[items.theme == th]
         txt = s[s.slot == "text"]
         rows.append({"theme": th, "appeared": s.year.nunique(), "of_years": n_years,
-                     "appeared_since_2014": recent[recent.theme == th].year.nunique(),
-                     "years_since_2014": recent.year.nunique(),
                      "as_text": len(txt), "last_text": int(txt.year.max()) if len(txt) else None,
                      "as_essay": int(s.slot.str.startswith("essay").sum()),
-                     "as_short_ex": int(s.slot.str.startswith("ex").sum())})
+                     "as_short_ex": int(s.slot.str.startswith("ex").sum()),
+                     "last_seen": int(s.year.max()) if len(s) else None})
     return pd.DataFrame(rows)
 
 
@@ -269,52 +225,40 @@ def chapter_facts(items: pd.DataFrame) -> pd.DataFrame:
 @dataclass
 class Results:
     items: pd.DataFrame
-    tax: pd.DataFrame
     chapters: pd.DataFrame
-    concept_summary: pd.DataFrame
-    concept_per_year: pd.DataFrame
-    calib: pd.DataFrame
-    text_summary: pd.DataFrame
-    essay_summary: pd.DataFrame
+    papers: pd.DataFrame
+    appear_eval: pd.DataFrame
+    text_eval: pd.DataFrame
+    essay_eval: pd.DataFrame
     forecast: pd.DataFrame
-    chapter_forecast: pd.DataFrame
-    best: str
+    text_method: str
+    next_year: int
 
 
 def run() -> Results:
-    items, tax, chapters = load()
-    pres = presence_matrix(items, tax.concept.tolist(), "concept")
-    panel = build_panel(pres, items, tax)
-    per_year, summary, preds = evaluate_concepts(panel)
-    best = summary.drop(index="base_rate").index[0]
-    calib = calibration(preds, best)
-    text_summary = evaluate_text(items)
-    essay_summary = evaluate_essay(items)
-
+    items, chapters, papers = load()
+    appear_eval = evaluate_appear(items)
+    text_eval = evaluate_text(items)
+    essay_eval = evaluate_essay(items)
+    text_method = text_eval.index[0]                      # lowest log loss in back-testing
     nxt = int(items.year.max()) + 1
-    f = features_for_year(nxt, pres, items, tax)
-    for m in MODELS:
-        f[f"p_{m}"] = fit_predict(m, panel, f)
-    f["p_best"] = f[f"p_{best}"]
-    f["last_seen"] = f.concept.map(items.groupby("concept").year.max())
-    f["times_seen"] = f.concept.map(pres.sum())
-    f = f.merge(tax[["concept", "name_fr", "name_ar"]], on="concept").merge(
-        chapters[["theme", "chapter_ar", "chapter_en"]], on="theme")
-    forecast = f.sort_values("p_best", ascending=False).reset_index(drop=True)
-
-    p_any = chapter_appear_prob(items, nxt, None, prior=0.5)
-    p_text = text_theme_probs(items, nxt, text_summary.index[0])
-    p_essay = chapter_appear_prob(items, nxt, ["essay1", "essay2"], prior=0.4)
-    cf = chapters.copy()
-    cf["p_appears"] = cf.theme.map(p_any)
-    cf["p_text"] = cf.theme.map(p_text)
-    cf["p_essay"] = cf.theme.map(p_essay)
-    cf = cf.merge(chapter_facts(items), on="theme").sort_values("p_text", ascending=False)
-    return Results(items, tax, chapters, summary, per_year, calib, text_summary, essay_summary,
-                   forecast, cf.reset_index(drop=True), best)
+    # Use whichever "appears" method had the lower back-test error.
+    appear_method = appear_eval.brier.idxmin()
+    if appear_method == "flat_rate":
+        p_any = dict.fromkeys(THEMES, flat_appear_rate(items, nxt))
+    else:
+        p_any = appear_probs(items, nxt)
+    p_text = text_probs(items, nxt, text_method)
+    fc = chapters.copy()
+    fc["p_appears"] = fc.theme.map(p_any)
+    fc["p_text"] = fc.theme.map(p_text)
+    for m in TEXT_METHODS:
+        fc[f"p_text_{m}"] = fc.theme.map(text_probs(items, nxt, m))
+    fc = fc.merge(chapter_facts(items), on="theme").sort_values("p_text", ascending=False).reset_index(drop=True)
+    return Results(items, chapters, papers, appear_eval, text_eval, essay_eval, fc, text_method, nxt)
 
 
-# --------------------------------------------------------------------------- figures
+# --------------------------------------------------------------------------- figure
 INK, INK2, GRID, BASE, BAR = "#1a1a1a", "#666666", "#e7e7e7", "#c2c2c2", "#257de0"
 
 
@@ -324,7 +268,8 @@ def _hbar(labels: list[str], values: list[float], title: str, subtitle: str, pat
     import matplotlib.pyplot as plt
 
     n = len(labels)
-    fig, ax = plt.subplots(figsize=(8, 0.42 * n + 1.3), dpi=150)
+    h = 0.42 * n + 1.3
+    fig, ax = plt.subplots(figsize=(8, h), dpi=150)
     y = np.arange(n)[::-1]
     ax.barh(y, values, height=0.62, color=BAR, edgecolor="white", linewidth=2)
     for yi, v in zip(y, values):
@@ -339,26 +284,20 @@ def _hbar(labels: list[str], values: list[float], title: str, subtitle: str, pat
     ax.spines["left"].set_color(BASE)
     ax.tick_params(axis="both", length=0)
     fig.text(0.01, 0.985, title, fontsize=12, color=INK, weight="bold", va="top")
-    fig.text(0.01, 0.985 - 0.45 / (0.42 * n + 1.3), subtitle, fontsize=9, color=INK2, va="top")
-    fig.tight_layout(rect=(0, 0, 1, 1 - 0.75 / (0.42 * n + 1.3)))
+    fig.text(0.01, 0.985 - 0.45 / h, subtitle, fontsize=9, color=INK2, va="top")
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.75 / h))
     fig.savefig(path, facecolor="white")
     plt.close(fig)
 
 
-def make_figures(r: Results) -> dict[str, str]:
+def make_figure(r: Results) -> str:
     FIG.mkdir(parents=True, exist_ok=True)
-    nxt = int(r.items.year.max()) + 1
-    f = r.forecast
-    _hbar([f"{a}  ·  {b}" for a, b in zip(f.chapter_en, f.name_fr)], f.p_best.tolist(),
-          f"Philosophy {nxt}: chance each idea appears",
-          f"Estimate from {r.items.year.nunique()} past papers ({MODEL_LABELS[r.best].split(' (')[0].lower()}); not a forecast of the actual exam",
-          FIG / "ideas.png")
-    c = r.chapter_forecast.sort_values("p_text", ascending=False)
+    c = r.forecast.sort_values("p_text", ascending=False)
     _hbar(c.chapter_en.tolist(), c.p_text.tolist(),
-          f"Philosophy {nxt}: which chapter gets the 6-point text",
-          "Based on how often each chapter was the text, and that it has never repeated two years running",
+          f"BAC Informatique · Philosophy {r.next_year}: which chapter gets the 6-point text",
+          f"Estimate from {r.items.year.nunique()} past papers; not a forecast of the actual exam",
           FIG / "text_chapter.png")
-    return {"ideas": "figures/ideas.png", "text": "figures/text_chapter.png"}
+    return "figures/text_chapter.png"
 
 
 # --------------------------------------------------------------------------- report
@@ -366,105 +305,91 @@ def _pct(x: float) -> str:
     return f"{x:.0%}"
 
 
-def write_report(r: Results, figs: dict[str, str]) -> str:
-    nxt = int(r.items.year.max()) + 1
-    first, last = int(r.items.year.min()), int(r.items.year.max())
-    cf = r.chapter_forecast
-    s = r.concept_summary
-    text_seq = (r.items[r.items.slot == "text"].sort_values("year")
-                .merge(r.chapters[["theme", "chapter_en"]], on="theme"))
-    repeats = sum(a == b for a, b in zip(text_seq.theme, text_seq.theme[1:]))
-    medium = r.items[r.items.confidence == "medium"]
-    best_label = MODEL_LABELS[r.best]
-    ml_gap = s.loc[["logistic", "lightgbm"], "avg_precision"].max() - s.loc[["frequency", "recency_weighted"], "avg_precision"].max()
+def write_report(r: Results, fig: str) -> str:
+    items, fc, nxt = r.items, r.forecast, r.next_year
+    first, last = int(items.year.min()), int(items.year.max())
+    n = items.year.nunique()
+    seq = items[items.slot == "text"].sort_values("year").merge(r.chapters[["theme", "chapter_ar"]], on="theme")
+    repeats = sum(a == b for a, b in zip(seq.theme, seq.theme[1:]))
+    te = r.text_eval
+    best = te.loc[r.text_method]
+    ml_better = te.loc["logistic", "log_loss"] < te.drop(index="logistic").log_loss.min()
+    essay_ok = r.essay_eval.loc["recency_weighted", "brier"] < r.essay_eval.loc["flat_40pct", "brier"]
+    ev = r.papers.evidence.value_counts()
+    cross_medium = items[(items.confidence == "medium") & items.notes.fillna("").str.contains(
+        r"SO\.|ID\.|PO\.|could be|uncertain", regex=True)]
     L = []
     w = L.append
-    w(f"# BAC Philosophy {nxt} — scientific sections (Math · Sciences exp. · Info)\n")
+    w(f"# BAC Informatique — Philosophy {nxt}: which chapters?\n")
     w(f"*BacScope {VERSION} · generated {date.today().isoformat()} by `python -m bacpred.models.philo` from "
-      f"{r.items.year.nunique()} papers ({first}–{last}, main session). "
-      "These are statistical estimates from past papers, **not** a prediction of the actual exam.*\n")
-    w(f"> **{VERSION} status:** chapters are the **5 official programme chapters**. The ideas inside each chapter "
-      "are still **provisional** (built from the papers themselves) until a good resource for each chapter's "
-      "sub-points is found. Small dataset: 19 papers.\n")
+      f"{n} papers sat by the Informatique section ({first}–{last}, main session). "
+      "Statistical estimates from past papers, **not** a prediction of the actual exam.*\n")
 
     w("## 1. The short answer\n")
-    top_text = cf.sort_values("p_text", ascending=False).iloc[:2]
-    w(f"* **All five chapters will very probably appear** — the paper covers nearly the whole programme every year "
-      f"(chance of each chapter appearing: {_pct(cf.p_appears.min())}–{_pct(cf.p_appears.max())}). Revise all five.\n"
-      f"* **The 6-point text** is most likely on **{top_text.iloc[0].chapter_ar} ({_pct(top_text.iloc[0].p_text)})** "
-      f"or **{top_text.iloc[1].chapter_ar} ({_pct(top_text.iloc[1].p_text)})**.\n"
-      f"* **Ideas most likely to come up:** " +
-      ", ".join(f"{row.name_ar} ({_pct(row.p_best)})" for row in r.forecast.head(4).itertuples()) + ".\n")
+    top = fc.sort_values("p_text", ascending=False)
+    lo, hi = fc.p_appears.min(), fc.p_appears.max()
+    rng = _pct(lo) if round(lo, 2) == round(hi, 2) else f"{_pct(lo)}–{_pct(hi)}"
+    w(f"* **All five chapters very probably appear** (about {rng} each): "
+      "the paper covers almost the whole programme every year. Revise all five.\n"
+      f"* **The 6-point text** is most likely on **{top.iloc[0].chapter_ar}** ({_pct(top.iloc[0].p_text)}) or "
+      f"**{top.iloc[1].chapter_ar}** ({_pct(top.iloc[1].p_text)}); least likely on **{top.iloc[-1].chapter_ar}** "
+      f"({_pct(top.iloc[-1].p_text)}), last year's text chapter.\n")
 
-    # The essay-chapter % is only shown if it beat the flat 2-in-5 guess in the back-test.
-    essay_ok = r.essay_summary.loc["recency_weighted", "brier"] < r.essay_summary.loc["flat_40pct", "brier"]
-    w("## 2. Chapters\n")
-    head = "| Chapter | Chance it appears | Chance it is the 6-pt text |"
-    head += " Chance it is an essay subject |" if essay_ok else ""
-    w(head + f" Appeared ({first}–{last}) | Times as text | Last time as text |")
-    w("|---|---|---|" + ("---|" if essay_ok else "") + "---|---|---|")
-    for row in cf.itertuples():
-        essay = f" {_pct(row.p_essay)} |" if essay_ok else ""
-        w(f"| {row.chapter_ar} — {row.chapter_fr} | {_pct(row.p_appears)} | **{_pct(row.p_text)}** |{essay}"
-          f" {row.appeared}/{row.of_years} | {row.as_text} | {row.last_text} |")
+    w("## 2. The five chapters\n")
+    w(f"| Chapter | Chance it appears | Chance it is the 6-pt text | Appeared ({first}–{last}) | Times as text | Last time as text | Times as essay subject |")
+    w("|---|---|---|---|---|---|---|")
+    for row in fc.itertuples():
+        w(f"| {row.chapter_ar} — {row.chapter_fr} | {_pct(row.p_appears)} | **{_pct(row.p_text)}** "
+          f"| {row.appeared}/{row.of_years} | {row.as_text} | {row.last_text} | {row.as_essay} |")
+    w(f"\n![Which chapter gets the text]({fig})\n")
+    w("**Text history:** " + " · ".join(f"{y} {c}" for y, c in zip(seq.year, seq.chapter_ar)) + "\n")
+    w(f"The text chapter has repeated two years in a row **{repeats} times in {len(seq) - 1}**. "
+      "That is a pattern in past papers, not a rule.\n")
     if not essay_ok:
-        w("\n*No essay-subject % is shown: in the back-test, guessing it from past papers did worse than simply "
-          "saying 40% (2 essay subjects out of 5 chapters) for every chapter. Past essays do not help predict the next ones.*")
-    w(f"\n![Which chapter gets the text]({figs['text']})\n")
-    w(f"**Text history:** " + " · ".join(f"{y} {c}" for y, c in zip(text_seq.year, text_seq.chapter_en)) + "\n")
-    w(f"The text chapter has repeated two years in a row **{repeats} times in {len(text_seq) - 1}** — "
-      "that is why last year's text chapter gets a low %. It is a pattern in past papers, not a rule.\n")
+        w("*No essay-subject % is given: in back-testing, history predicted the essay chapters worse than "
+          "simply saying 40% (2 essay subjects out of 5 chapters).*\n")
 
-    w("## 3. Ideas inside each chapter (provisional)\n")
-    w(f"![Chance each idea appears]({figs['ideas']})\n")
-    w("| Chapter | Idea | Chance it appears | Came up (of 19) | Last seen |")
+    w("## 3. How much to trust these %\n")
+    w(f"Each method was tested on the {TEST_YEARS[0]}–{TEST_YEARS[-1]} papers: for every year it only saw "
+      "earlier papers, then its % were compared with what the exam really contained.\n")
+    w("**Which chapter gets the text** (*error* = log loss and Brier, lower is better):\n")
+    w("| Method | Right chapter 1st | Right chapter in top 2 | Error (log loss) | Error (Brier) |")
     w("|---|---|---|---|---|")
-    for ch in cf.theme:
-        sub = r.forecast[r.forecast.theme == ch].sort_values("p_best", ascending=False)
-        for row in sub.itertuples():
-            w(f"| {row.chapter_ar} | {row.name_ar} — {row.name_fr} | **{_pct(row.p_best)}** | {row.times_seen} | {row.last_seen} |")
-    w("\nInside a chapter the ideas compete: the chapter almost surely appears, and the % says which idea "
-      "it is likely to be about. A low % does **not** rule an idea out — it has only been rare so far.\n")
+    for m, row in te.iterrows():
+        mark = " ← used" if m == r.text_method else ""
+        w(f"| {TEXT_METHODS[m]}{mark} | {_pct(row.top1)} | {_pct(row.top2)} | {row.log_loss:.2f} | {row.brier:.3f} |")
+    w(f"\n**Reading it:** a pure guess gets the chapter first 20% of the time and in the top 2 40% of the time. "
+      f"The method used gets {_pct(best.top1)} and {_pct(best.top2)}. "
+      + ("Machine learning (logistic regression) scored best, " if ml_better else
+         "Machine learning (logistic regression) did not beat the simple methods, ")
+      + "but with only a handful of test years the differences are small — the one solid signal is that last "
+      "year's text chapter rarely comes back.\n")
+    ae = r.appear_eval
+    flat_wins = ae.loc["flat_rate", "brier"] <= ae.loc["recency_weighted", "brier"]
+    w(f"**Whether a chapter appears:** one flat % for every chapter had error {ae.loc['flat_rate', 'brier']:.3f}; "
+      f"giving each chapter its own recency-weighted % had {ae.loc['recency_weighted', 'brier']:.3f} (lower is better). "
+      + ("Per-chapter history did not help, so the same % is given to every chapter. " if flat_wins else
+         "Per-chapter history helped, so each chapter gets its own %. ")
+      + "Every chapter is near-certain, so there is little to predict here.\n")
 
-    w("## 4. How much to trust these %\n")
-    w(f"Each method was tested on {TEST_YEARS[0]}–{TEST_YEARS[-1]}: for every year, it only saw earlier papers, "
-      "then its guesses were compared with what the exam really contained.\n")
-    w("**Ideas — which method guesses best?** (*top-5 hits* = how many of its 5 highest-% ideas really appeared, "
-      "out of 5; *score* = average precision, higher is better; *error* = Brier score, lower is better)\n")
-    w("| Method | Top-5 hits | Score | ± year to year | Error |")
-    w("|---|---|---|---|---|")
-    for m, row in s.iterrows():
-        w(f"| {MODEL_LABELS[m]} | {row['precision@5'] * 5:.1f} / 5 | {row['avg_precision']:.2f} | {row['ap_std']:.2f} | {row['brier']:.3f} |")
-    w(f"\n**Result:** every method beats guessing by a wide margin, but the machine-learning models "
-      f"{'do not beat' if ml_gap <= 0.02 else 'only slightly beat'} simple counting — the differences are smaller "
-      "than the year-to-year swings. With 19 papers that is expected. The % shown above use "
-      f"**{best_label.lower()}**, the best-scoring method.\n")
-    w("**Are the % honest?** When the method gave an idea a certain %, how often did it really appear?\n")
-    w("| Method said | Times | It said on average | It really appeared |")
-    w("|---|---|---|---|")
-    for b, row in r.calib.iterrows():
-        if row.predictions:
-            w(f"| {b} | {int(row.predictions)} | {_pct(row.avg_predicted)} | {_pct(row.actually_appeared)} |")
-    w("\nIf the last two columns are close, a 70% really behaves like 70%. Rows with few predictions are noisy.\n")
-    t = r.text_summary
-    w(f"**Text chapter:** the method used guessed the right chapter first {_pct(t.iloc[0].top1)} of the time and "
-      f"in its top 2 {_pct(t.iloc[0].top2)} of the time (pure guessing: 20% and 40%). So it cannot really pick "
-      "the text chapter; the one useful signal is that last year's text chapter is unlikely to return. "
-      f"**Essay chapters:** error {r.essay_summary.loc['recency_weighted', 'brier']:.3f} vs "
-      f"{r.essay_summary.loc['flat_40pct', 'brier']:.3f} for a flat 40% guess (lower is better)"
-      f"{'.' if essay_ok else ' — no better than guessing, so not shown.'}\n")
-
-    w("## 5. Data and limits\n")
-    w("* **Source:** bacweb.tn (catalog API + archive pages), collected with `python -m bacpred.cli collect`; "
-      "papers downloaded and checked by SHA-256. Math, Sciences exp. and Info take one common paper (identical files).\n"
-      "* **Paper format (every year):** two short exercises (2 pts each), a text analysis (6 pts), "
-      "an essay chosen from 2 subjects (10 pts).\n"
-      f"* **Tagging:** {len(r.items)} items tagged by reading the scanned papers (no text layer in the PDFs). "
-      f"{len(medium)} tags are uncertain (`confidence = medium` in `data/processed/philo_items.csv`).\n"
-      "* **Site errors handled:** the 2021 Sciences link serves the 2020 paper (the real 2021 paper is the Math file); "
-      "two Info links (2016, 2024) return 404, so the identical Math/Sciences copies were used.\n"
-      "* **Not included:** the 2008 old-regime paper and 1994–2007 papers (older programme).\n"
-      "* **What no model can know:** examiners' choices and programme changes. Every chapter can appear.\n")
+    w("## 4. Data and limits\n")
+    w(f"* **Exams used:** only papers sat by the **BAC Informatique** section, main session, {first}–{last} "
+      f"(the 2008 paper is the new-regime one). Per-year evidence: `data/processed/philo_papers.csv`.\n"
+      f"  * {ev.get('info_link', 0)} years: the Informatique file on bacweb.tn.")
+    if not STRICT_INFO_LINKS:
+        w(f"  * {ev.get('info_link_404', 0) + ev.get('info_link_wrong_year', 0)} years with a broken Informatique "
+          "link on the site — 2016 and 2024 return 404, and the 2021 link serves the 2020 paper. The paper headers "
+          "list **علوم الإعلامية** among the sections, so the identical Math-section copy was used. "
+          "Set `STRICT_INFO_LINKS = True` to leave these years out.")
+    w("* **Paper format (every year):** two short exercises (2 pts each), a text analysis (6 pts), "
+      "an essay chosen from 2 subjects (10 pts). Informatique sits the same paper as the Math and "
+      "Sciences sections (identical files).\n"
+      f"* **Tagging:** {len(items)} items tagged by chapter by reading the scanned papers. "
+      f"{len(cross_medium)} tags are uncertain between two chapters (`confidence = medium` in "
+      "`data/processed/philo_items.csv`).\n"
+      "* **Not included:** papers before 2008 (older programme) and the 2008 old-regime paper.\n"
+      "* **What no model can know:** examiners' choices and programme changes. Every chapter can appear "
+      "anywhere in the paper.\n")
     text = "\n".join(L)
     (OUT / f"philo_{nxt}.md").write_text(text, encoding="utf-8")
     return text
@@ -473,26 +398,24 @@ def write_report(r: Results, figs: dict[str, str]) -> str:
 def main() -> None:
     r = run()
     OUT.mkdir(exist_ok=True)
-    nxt = int(r.items.year.max()) + 1
-    r.concept_per_year.to_csv(OUT / "philo_eval_per_year.csv", index=False)
-    r.forecast.to_csv(OUT / f"philo_{nxt}_concepts.csv", index=False)
-    r.chapter_forecast.to_csv(OUT / f"philo_{nxt}_chapters.csv", index=False)
-    r.calib.to_csv(OUT / "philo_calibration.csv")
-    (OUT / f"philo_{nxt}_text_theme.json").write_text(json.dumps(
-        {"method": r.text_summary.index[0], "p": dict(zip(r.chapter_forecast.chapter_en, r.chapter_forecast.p_text))},
-        indent=2), encoding="utf-8")
-    figs = make_figures(r)
-    write_report(r, figs)
+    cols = ["theme", "chapter_ar", "chapter_fr", "chapter_en", "p_appears", "p_text"] + \
+           [f"p_text_{m}" for m in TEXT_METHODS] + ["appeared", "of_years", "as_text", "last_text", "as_essay"]
+    r.forecast[cols].to_csv(OUT / f"philo_{r.next_year}_chapters.csv", index=False)
+    r.text_eval.to_csv(OUT / "philo_eval_text.csv")
+    (OUT / f"philo_{r.next_year}_text_chapter.json").write_text(json.dumps(
+        {"section": SECTION, "method": r.text_method,
+         "p_text": dict(zip(r.forecast.chapter_ar, r.forecast.p_text)),
+         "p_appears": dict(zip(r.forecast.chapter_ar, r.forecast.p_appears))},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+    write_report(r, make_figure(r))
     pd.set_option("display.width", 200)
-    print(f"== Ideas: back-test {TEST_YEARS[0]}-{TEST_YEARS[-1]} ==")
-    print(r.concept_summary.round(3).to_string())
-    print("\n== Reliability of the % (", r.best, ") ==")
-    print(r.calib.round(2).to_string())
-    print("\n== Text chapter ==\n" + r.text_summary.round(3).to_string())
-    print("\n== Essay chapter ==\n" + r.essay_summary.round(3).to_string())
-    print(f"\n== {nxt} chapters ==")
-    print(r.chapter_forecast[["chapter_en", "p_appears", "p_text", "p_essay"]].round(2).to_string(index=False))
-    print(f"\nReport: reports/philo_{nxt}.md  Figures: reports/figures/")
+    print(f"Section: {SECTION}  papers: {r.items.year.nunique()} ({r.items.year.min()}-{r.items.year.max()})")
+    print("\n== Text chapter: back-test ==\n" + r.text_eval.round(3).to_string())
+    print("\n== Chapter appears: back-test ==\n" + r.appear_eval.round(3).to_string())
+    print("\n== Essay chapter: back-test ==\n" + r.essay_eval.round(3).to_string())
+    print(f"\n== {r.next_year} ==")
+    print(r.forecast[["chapter_en", "p_appears", "p_text"]].round(2).to_string(index=False))
+    print(f"\nReport: reports/philo_{r.next_year}.md")
 
 
 if __name__ == "__main__":
